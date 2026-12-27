@@ -72,7 +72,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.exe --verify-tag --title "램지기 $GITHUB_REF_NAME" --generate-notes
+        run: |
+          # 웹에서 릴리스를 먼저 만들었다면 설치 파일만 올립니다.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.exe
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.exe --verify-tag --title "램지기 $GITHUB_REF_NAME" --generate-notes
+          fi
 
   update-test:
     needs: release
