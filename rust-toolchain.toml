@@ -1,0 +1,6 @@
+# 1.101.0으로 만들면 우분투의 mingw 링커와 스레드 저장소(TLS) 처리가 맞지 않아
+# 실제 윈도우에서 시작하자마자 종료됩니다. 올릴 때는 windows-test 통과를 확인하세요.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+targets = ["x86_64-pc-windows-gnu"]

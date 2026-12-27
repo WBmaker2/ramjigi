@@ -18,7 +18,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-mingw-w64-x86-64 nsis
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          rustup toolchain install
       - name: 버전이 서로 같은지 확인
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
