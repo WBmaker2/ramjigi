@@ -68,7 +68,8 @@ Write-Host "::notice title=측정값::자체 메모리 트레이 $hidden MB, 창
 
 # 실행 중 덮어쓰기 설치. 꺼 둔 자동 실행이 다시 켜지지 않아야 합니다.
 Remove-ItemProperty $run RamJigi
-Start-Process $setup '/S /RELAUNCH' -Wait
+# -Wait는 다시 실행된 램지기까지 기다리므로 설치 프로그램만 기다립니다.
+(Start-Process $setup '/S /RELAUNCH' -PassThru).WaitForExit()
 Start-Sleep 5
 Check $app.HasExited '업데이트 설치 전에 이전 프로그램 종료'
 Check ([W]::IsWindowVisible((Window))) '업데이트 뒤 자동으로 다시 실행'
