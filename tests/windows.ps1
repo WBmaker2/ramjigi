@@ -52,11 +52,12 @@ Start-Sleep 8
 Check ([W]::IsWindowVisible((Window))) '다시 실행하면 창이 열림'
 
 # 가만히 쉬는 프로그램, 계속 일하는 프로그램, 창이 있는 프로그램을 하나씩 준비합니다.
-$fill = '$b = [byte[]]::new(600MB); for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 1 }; '
+# 내용이 같은 페이지는 윈도우가 스스로 합쳐 버리므로 무작위 값으로 채웁니다.
+$fill = '$b = [byte[]]::new(600MB); [Random]::new().NextBytes($b); '
 $idle = Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', ($fill + 'Start-Sleep 900; $b.Length')
 $busy = Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', ($fill + 'while ($true) { for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 2 } }')
 $source = 'using System; using System.Windows.Forms; public static class P { static byte[] b = new byte[300 << 20];
-  [STAThread] public static void Main() { for (int i = 0; i < b.Length; i += 4096) b[i] = 1; Application.Run(new Form { Text = "BigApp" }); } }'
+  [STAThread] public static void Main() { new Random().NextBytes(b); Application.Run(new Form { Text = "BigApp" }); } }'
 Set-Content "$env:TEMP\BigApp.cs" $source
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe "/out:$env:TEMP\BigApp.exe" "$env:TEMP\BigApp.cs"
 $big = Start-Process "$env:TEMP\BigApp.exe" -PassThru
@@ -82,12 +83,17 @@ $after = AvailMB
 $idleAfter = PrivateMB $idle.Id
 $busyAfter = PrivateMB $busy.Id
 Check (-not $app.HasExited) '최적화 뒤에도 정상 실행'
+Check ($idleBefore -gt 500) "정리 전에는 메모리를 차지하고 있음 ($idleBefore MB)"
 Check ($idleAfter -lt $idleBefore / 2) "쉬는 프로그램은 정리 ($idleBefore → $idleAfter MB)"
 Check ($busyAfter -gt $busyBefore * 0.9) "일하는 프로그램은 그대로 ($busyBefore → $busyAfter MB)"
 Check (-not $idle.HasExited) '정리된 프로그램도 계속 실행'
 $shown = PrivateMB $app.Id
 Check ($hidden -lt 15 -and $shown -lt 25) "자체 메모리 (트레이 $hidden MB, 창 $shown MB)"
 Write-Host "::notice title=측정값::자체 메모리 트레이 $hidden MB, 창 $shown MB / 쉬는 프로그램 $idleBefore → $idleAfter MB / 일하는 프로그램 $busyBefore → $busyAfter MB / 사용 가능 $before → $after MB"
+Start-Sleep 60
+$later = AvailMB
+$idleLater = PrivateMB $idle.Id
+Check ($idleLater -lt $idleBefore / 2) "1분 뒤에도 정리된 상태 유지 ($idleLater MB, 사용 가능 $before → $after → $later MB)"
 Stop-Process $idle, $busy
 
 # 종료 버튼: 목록에서 BigApp을 찾을 때까지 줄마다 눌러 확인 창의 내용을 봅니다.
