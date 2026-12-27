@@ -140,21 +140,138 @@ impl RetentionCheck {
 
 pub const TOP_APPS: usize = 5;
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppUsage {
+    /// 실행 파일 이름 (예: chrome.exe). 앱을 종료할 때 대상을 찾는 데 씁니다.
+    pub exe: String,
+    pub label: String,
+    pub bytes: u64,
+}
+
 /// 같은 실행 파일끼리 합쳐서 메모리를 많이 쓰는 순서로 5개를 고릅니다.
-pub fn top_apps(processes: impl Iterator<Item = (String, u64)>) -> Vec<(String, u64)> {
-    let mut apps: Vec<(String, u64)> = Vec::new();
+pub fn top_apps<'a>(processes: impl Iterator<Item = (&'a str, u64)>) -> Vec<AppUsage> {
+    let mut apps: Vec<(&str, u64)> = Vec::new();
     for (name, bytes) in processes {
-        match apps.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+        match apps.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
             Some(app) => app.1 += bytes,
             None => apps.push((name, bytes)),
         }
     }
     apps.sort_by(|a, b| b.1.cmp(&a.1));
     apps.truncate(TOP_APPS);
-    for (name, _) in &mut apps {
-        *name = friendly_name(name);
+    apps.into_iter()
+        .map(|(exe, bytes)| AppUsage { exe: exe.to_string(), label: friendly_name(exe), bytes })
+        .collect()
+}
+
+/// 창이 있어도 사용자가 끌 대상이 아닌 윈도우 구성 요소와 램지기 자신.
+pub fn is_closable(exe: &str) -> bool {
+    const NOT_APPS: [&str; 9] = [
+        "ramjigi.exe", "explorer.exe", "applicationframehost.exe", "textinputhost.exe",
+        "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe",
+        "lockapp.exe", "systemsettings.exe",
+    ];
+    !NOT_APPS.iter().any(|n| exe.eq_ignore_ascii_case(n))
+}
+
+/// 최근 몇 분간 거의 움직이지 않은 프로세스를 CPU 사용 시간으로 찾습니다.
+pub struct IdleTracker {
+    /// pid 순서로 정렬되어 있습니다.
+    entries: Vec<IdleEntry>,
+    first: Option<u64>,
+    last: u64,
+}
+
+struct IdleEntry {
+    pid: u32,
+    /// 시작 시각. 같은 pid를 다른 프로그램이 다시 쓰는 경우를 구분합니다.
+    created: i64,
+    cpu: i64,
+    last_active: u64,
+}
+
+impl Default for IdleTracker {
+    fn default() -> Self {
+        Self::new()
     }
-    apps
+}
+
+impl IdleTracker {
+    pub const IDLE_MS: u64 = 3 * 60 * 1000;
+
+    pub const fn new() -> Self {
+        Self { entries: Vec::new(), first: None, last: 0 }
+    }
+
+    /// (pid, 시작 시각, 누적 CPU 시간[100ns]) 목록을 약 30초마다 넣습니다.
+    pub fn sample(&mut self, now_ms: u64, processes: impl Iterator<Item = (u32, i64, i64)>) {
+        // 코어 하나의 0.2%보다 많이 썼으면 움직인 것으로 봅니다. (1ms = 10,000 × 100ns)
+        let quiet = (now_ms.saturating_sub(self.last) as i64) * 10_000 / 500;
+        let mut next: Vec<IdleEntry> = Vec::with_capacity(self.entries.len() + 16);
+        for (pid, created, cpu) in processes {
+            let last_active = match self.find(pid, created) {
+                Some(old) if cpu - old.cpu <= quiet => old.last_active,
+                _ => now_ms,
+            };
+            next.push(IdleEntry { pid, created, cpu, last_active });
+        }
+        next.sort_unstable_by_key(|e| e.pid);
+        self.entries = next;
+        self.first.get_or_insert(now_ms);
+        self.last = now_ms;
+    }
+
+    fn find(&self, pid: u32, created: i64) -> Option<&IdleEntry> {
+        let i = self.entries.binary_search_by_key(&pid, |e| e.pid).ok()?;
+        Some(&self.entries[i]).filter(|e| e.created == created)
+    }
+
+    pub fn is_idle(&self, now_ms: u64, pid: u32, created: i64) -> bool {
+        self.find(pid, created).is_some_and(|e| now_ms.saturating_sub(e.last_active) >= Self::IDLE_MS)
+    }
+
+    /// 쉬는 앱을 가려낼 만큼 충분히 지켜봤는지.
+    pub fn ready(&self, now_ms: u64) -> bool {
+        self.first.is_some_and(|t| now_ms.saturating_sub(t) >= Self::IDLE_MS)
+    }
+}
+
+/// 이 비율보다 낮으면 최적화가 필요 없다고 안내합니다.
+pub const COMFORTABLE_PERCENT: u32 = 70;
+
+/// 과부하 상태가 1분 이어지면 알리고, 그 뒤 30분은 다시 알리지 않습니다.
+pub struct WarnPolicy {
+    over_since: Option<u64>,
+    last_warn: Option<u64>,
+}
+
+impl Default for WarnPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WarnPolicy {
+    const LASTING_MS: u64 = 60_000;
+    const REPEAT_MS: u64 = 30 * 60 * 1000;
+
+    pub const fn new() -> Self {
+        Self { over_since: None, last_warn: None }
+    }
+
+    pub fn sample(&mut self, now_ms: u64, percent: u32, threshold: u32) -> bool {
+        if percent < threshold {
+            self.over_since = None;
+            return false;
+        }
+        let since = *self.over_since.get_or_insert(now_ms);
+        let warn = now_ms.saturating_sub(since) >= Self::LASTING_MS
+            && self.last_warn.is_none_or(|t| now_ms.saturating_sub(t) >= Self::REPEAT_MS);
+        if warn {
+            self.last_warn = Some(now_ms);
+        }
+        warn
+    }
 }
 
 /// 이름만으로 알기 어려운 실행 파일을 알아보기 쉽게 바꿉니다.
@@ -349,6 +466,47 @@ mod tests {
     }
 
     #[test]
+    fn finds_idle_processes() {
+        const SEC: i64 = 10_000_000; // 100ns 단위
+        let mut t = IdleTracker::new();
+        // 1: 계속 쉼, 2: 계속 일함, 3: 쉬다가 마지막에 일함, 4: 중간에 다른 프로그램으로 바뀜
+        for i in 0..=7i64 {
+            let created4 = if i < 4 { 1 } else { 2 };
+            let list = [(4, created4, 0), (1, 1, 50 * SEC + i * SEC / 50), (2, 1, i * SEC),
+                (3, 1, if i == 7 { SEC } else { 0 })];
+            t.sample(i as u64 * 30_000, list.into_iter());
+            assert_eq!(t.ready(i as u64 * 30_000), i >= 6);
+        }
+        let now = 210_000;
+        assert!(t.is_idle(now, 1, 1));
+        assert!(!t.is_idle(now, 2, 1));
+        assert!(!t.is_idle(now, 3, 1));
+        assert!(!t.is_idle(now, 4, 2));
+        assert!(!t.is_idle(now, 1, 9), "같은 pid의 다른 프로그램");
+        assert!(!t.is_idle(now, 99, 1), "처음 보는 프로그램");
+    }
+
+    #[test]
+    fn warns_only_when_overload_lasts() {
+        let mut w = WarnPolicy::new();
+        assert!(!w.sample(0, 85, 80));
+        assert!(!w.sample(50_000, 85, 80));
+        assert!(!w.sample(55_000, 75, 80));
+        assert!(!w.sample(60_000, 85, 80));
+        assert!(!w.sample(110_000, 85, 80));
+        assert!(w.sample(120_000, 85, 80));
+        assert!(!w.sample(10 * MIN, 85, 80));
+        assert!(w.sample(32 * MIN, 85, 80));
+    }
+
+    #[test]
+    fn system_windows_are_not_closable() {
+        assert!(is_closable("chrome.exe"));
+        assert!(!is_closable("Explorer.EXE"));
+        assert!(!is_closable("RamJigi.exe"));
+    }
+
+    #[test]
     fn versions() {
         let url = |s: &str| version_from_release_url(&format!("https://github.com/o/r/releases{s}"));
         assert_eq!(url("/tag/v1.10.0"), Some(Version(1, 10, 0)));
@@ -363,8 +521,9 @@ mod tests {
     fn groups_and_ranks_apps() {
         let list = [("a.exe", 5), ("chrome.exe", 30), ("b.exe", 6), ("Chrome.exe", 40),
             ("KakaoTalk.exe", 20), ("MyTool.EXE", 50), ("System", 1), ("c.exe", 2)];
-        let top = top_apps(list.iter().map(|(n, b)| (n.to_string(), *b)));
-        let names: Vec<_> = top.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+        let top = top_apps(list.iter().copied());
+        let names: Vec<_> = top.iter().map(|a| (a.label.as_str(), a.bytes)).collect();
+        assert_eq!(top[0].exe, "chrome.exe");
         assert_eq!(names, [("Chrome", 70), ("MyTool", 50), ("카카오톡", 20), ("b", 6), ("a", 5)]);
     }
 

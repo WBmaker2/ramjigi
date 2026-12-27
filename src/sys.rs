@@ -1,16 +1,17 @@
 //! 메모리 측정, 최적화, 설정 저장 등 윈도우 API 묶음.
 
-use ramjigi_core::{clamp_threshold, top_apps, Settler, THRESHOLD_DEFAULT};
+use ramjigi_core::{clamp_threshold, is_closable, top_apps, AppUsage, Settler, THRESHOLD_DEFAULT};
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::System::ProcessStatus::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -61,43 +62,18 @@ pub fn trim_self() {
     }
 }
 
-struct Process(HANDLE);
-
-impl Process {
-    fn open(pid: u32, access: u32) -> Option<Process> {
-        let h = unsafe { OpenProcess(access, 0, pid) };
-        (!h.is_null()).then_some(Process(h))
-    }
-
-    /// 실행 파일 경로를 buf에 쓰고 그 부분을 돌려줍니다.
-    fn path<'a>(&self, buf: &'a mut [u16]) -> &'a [u16] {
-        let mut n = buf.len() as u32;
-        let ok = unsafe { QueryFullProcessImageNameW(self.0, 0, buf.as_mut_ptr(), &mut n) };
-        if ok == 0 {
-            n = 0;
-        }
-        &buf[..n as usize]
-    }
-
-    fn working_set(&self) -> usize {
-        unsafe {
-            let mut c: PROCESS_MEMORY_COUNTERS = zeroed();
-            let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            K32GetProcessMemoryInfo(self.0, &mut c, size);
-            c.WorkingSetSize
-        }
-    }
+/// 실행 중인 프로세스 하나.
+pub struct Proc {
+    pub pid: u32,
+    pub created: i64,
+    /// 누적 CPU 사용 시간 (100ns 단위).
+    pub cpu: i64,
+    /// 작업 관리자의 "메모리" 열과 같은 개인 작업 집합.
+    pub bytes: u64,
+    pub exe: String,
 }
 
-impl Drop for Process {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-
-fn foreground_path() -> Vec<u16> {
+pub fn foreground_pid() -> u32 {
     let mut pid = 0;
     unsafe {
         let w = GetForegroundWindow();
@@ -105,13 +81,7 @@ fn foreground_path() -> Vec<u16> {
             GetWindowThreadProcessId(w, &mut pid);
         }
     }
-    if pid == 0 {
-        return Vec::new();
-    }
-    let mut buf = [0u16; 1024];
-    Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
-        .map(|p| p.path(&mut buf).to_vec())
-        .unwrap_or_default()
+    pid
 }
 
 /// 최적화 결과(바이트).
@@ -122,47 +92,20 @@ pub struct Outcome {
 }
 
 /// 이보다 작은 프로세스는 비워도 얻는 것이 거의 없어 건너뜁니다.
-const MIN_WORKING_SET: usize = 10 * 1024 * 1024;
+pub const MIN_TRIM_BYTES: u64 = 10 * 1024 * 1024;
 
-/// 각 프로세스가 당장 쓰지 않는 메모리를 윈도우에 돌려주게 합니다.
+/// 주어진 프로세스들이 메모리를 윈도우에 돌려주게 합니다.
 /// 프로그램을 종료하지 않으며, 다시 필요한 부분은 윈도우가 알아서 불러옵니다.
-///
-/// `spare_foreground`: 지금 쓰고 있는 프로그램(같은 실행 파일 전체)은 건드리지 않습니다.
-pub fn optimize(spare_foreground: bool) -> Outcome {
-    let spare = if spare_foreground { foreground_path() } else { Vec::new() };
+pub fn optimize(pids: &[u32]) -> Outcome {
     let before = Mem::read();
-    let me = std::process::id();
-
-    let mut pids = vec![0u32; 1024];
-    let mut bytes = 0u32;
-    loop {
-        let cap = (pids.len() * 4) as u32;
-        if unsafe { K32EnumProcesses(pids.as_mut_ptr(), cap, &mut bytes) } == 0 {
-            return Outcome { before: before.avail, freed: 0 };
-        }
-        if bytes < cap {
-            break;
-        }
-        let bigger = pids.len() * 2;
-        pids.resize(bigger, 0);
-    }
-
-    let mut buf = [0u16; 1024];
-    for &pid in &pids[..bytes as usize / 4] {
-        if pid == 0 || pid == 4 || pid == me {
-            continue;
-        }
-        // 권한이 없는 시스템 프로세스는 열리지 않으므로 자연스럽게 제외됩니다.
-        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA;
-        let Some(p) = Process::open(pid, access) else { continue };
-        if p.working_set() < MIN_WORKING_SET {
-            continue;
-        }
-        if !spare.is_empty() && p.path(&mut buf) == spare.as_slice() {
-            continue;
-        }
+    for &pid in pids {
         unsafe {
-            K32EmptyWorkingSet(p.0);
+            // 권한이 없는 시스템 프로세스는 열리지 않으므로 자연스럽게 제외됩니다.
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, 0, pid);
+            if !h.is_null() {
+                K32EmptyWorkingSet(h);
+                CloseHandle(h);
+            }
         }
     }
 
@@ -178,9 +121,8 @@ pub fn optimize(spare_foreground: bool) -> Outcome {
     }
 }
 
-/// 메모리를 많이 쓰는 앱 목록. 한 번의 호출로 시스템 프로세스까지 모두 읽습니다.
-/// 값은 작업 관리자의 "메모리" 열과 같은 개인 작업 집합 기준입니다.
-pub fn heavy_apps() -> Vec<(String, u64)> {
+/// 실행 중인 모든 프로세스. 한 번의 호출로 시스템 프로세스까지 읽습니다.
+pub fn processes() -> Vec<Proc> {
     const HEADER: usize = size_of::<SYSTEM_PROCESS_INFORMATION>();
     // 8바이트 정렬을 맞추기 위해 u64로 잡습니다. 함수가 끝나면 바로 해제됩니다.
     let mut buf: Vec<u64> = Vec::new();
@@ -205,25 +147,105 @@ pub fn heavy_apps() -> Vec<(String, u64)> {
     let len = (need as usize).min(buf.capacity() * 8);
     let base = buf.as_ptr() as *const u8;
 
-    let mut rows: Vec<(String, u64, u64)> = Vec::new();
+    let mut list: Vec<Proc> = Vec::with_capacity(256);
+    let mut any_private = false;
     let mut offset = 0;
     while offset + HEADER <= len {
         let p = unsafe { &*(base.add(offset) as *const SYSTEM_PROCESS_INFORMATION) };
-        // 공개 문서에는 예약 영역으로 표시되지만, 윈도우 비스타부터 첫 8바이트가
-        // 개인 작업 집합 크기(WorkingSetPrivateSize)입니다.
-        let private = u64::from_ne_bytes(p.Reserved1[..8].try_into().unwrap());
+        // 공개 문서에는 예약 영역으로 표시되지만, 윈도우 비스타부터 다음과 같습니다.
+        // 0: 개인 작업 집합, 24: 시작 시각, 32: 사용자 CPU 시간, 40: 커널 CPU 시간
+        let field = |at: usize| i64::from_ne_bytes(p.Reserved1[at..at + 8].try_into().unwrap());
+        let private = field(0) as u64;
         if !p.UniqueProcessId.is_null() && !p.ImageName.Buffer.is_null() {
             let chars = p.ImageName.Length as usize / 2;
             let name = unsafe { std::slice::from_raw_parts(p.ImageName.Buffer, chars) };
-            rows.push((String::from_utf16_lossy(name), private, p.WorkingSetSize as u64));
+            any_private |= private > 0;
+            list.push(Proc {
+                pid: p.UniqueProcessId as usize as u32,
+                created: field(24),
+                cpu: field(32) + field(40),
+                bytes: if any_private { private } else { p.WorkingSetSize as u64 },
+                exe: String::from_utf16_lossy(name),
+            });
         }
         if p.NextEntryOffset == 0 {
             break;
         }
         offset += p.NextEntryOffset as usize;
     }
-    let has_private = rows.iter().any(|r| r.1 > 0);
-    top_apps(rows.into_iter().map(|(n, private, all)| (n, if has_private { private } else { all })))
+    list
+}
+
+/// 작업 표시줄에 보일 만한 창과 그 프로세스 번호.
+fn app_windows() -> Vec<(HWND, u32)> {
+    unsafe extern "system" fn each(w: HWND, out: LPARAM) -> i32 {
+        let out = &mut *(out as *mut Vec<(HWND, u32)>);
+        let tool = GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0;
+        if IsWindowVisible(w) != 0 && !tool && GetWindowTextLengthW(w) > 0 {
+            // 화면에 없는데 "보임"으로 표시되는 스토어 앱의 숨은 창을 거릅니다.
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(w, DWMWA_CLOAKED as _, &mut cloaked as *mut u32 as *mut _, 4);
+            let mut pid = 0;
+            GetWindowThreadProcessId(w, &mut pid);
+            if cloaked == 0 && pid != 0 {
+                out.push((w, pid));
+            }
+        }
+        1
+    }
+    let mut out = Vec::new();
+    unsafe {
+        EnumWindows(Some(each), &mut out as *mut Vec<(HWND, u32)> as LPARAM);
+    }
+    out
+}
+
+/// 사용자가 직접 끌 수 있는(창이 열려 있는) 앱 가운데 메모리를 많이 쓰는 5개.
+pub fn heavy_apps(list: &[Proc]) -> Vec<AppUsage> {
+    let windows = app_windows();
+    let mut open: Vec<&str> = list
+        .iter()
+        .filter(|p| is_closable(&p.exe) && windows.iter().any(|w| w.1 == p.pid))
+        .map(|p| p.exe.as_str())
+        .collect();
+    open.dedup();
+    top_apps(
+        list.iter()
+            .filter(|p| open.iter().any(|o| o.eq_ignore_ascii_case(&p.exe)))
+            .map(|p| (p.exe.as_str(), p.bytes)),
+    )
+}
+
+fn windows_of(exe: &str) -> Vec<HWND> {
+    let list = processes();
+    let same = |pid| list.iter().any(|p| p.pid == pid && p.exe.eq_ignore_ascii_case(exe));
+    app_windows().into_iter().filter(|w| same(w.1)).map(|w| w.0).collect()
+}
+
+/// 앱의 창마다 닫기(X)를 누른 것과 같은 요청을 보냅니다. 강제로 끝내지 않습니다.
+/// 하나라도 전달되면 true. 관리자 권한으로 실행된 앱에는 보낼 수 없습니다.
+pub fn request_close(exe: &str) -> bool {
+    windows_of(exe).into_iter().fold(false, |sent, w| {
+        let ok = unsafe { PostMessageW(w, WM_CLOSE, 0, 0) } != 0;
+        sent || ok
+    })
+}
+
+pub enum CloseState {
+    Closed,
+    WindowOpen,
+    /// 창은 닫혔지만 트레이 등에서 계속 실행 중.
+    Background,
+}
+
+pub fn close_state(exe: &str) -> CloseState {
+    if !processes().iter().any(|p| p.exe.eq_ignore_ascii_case(exe)) {
+        CloseState::Closed
+    } else if !windows_of(exe).is_empty() {
+        CloseState::WindowOpen
+    } else {
+        CloseState::Background
+    }
 }
 
 const APP_KEY: &str = "Software\\RamJigi";
@@ -264,6 +286,8 @@ fn write_dword(name: &str, v: u32) {
 pub struct Settings {
     pub auto: bool,
     pub threshold: u32,
+    /// 과부하가 이어질 때 알림을 띄울지.
+    pub warn: bool,
     /// "닫아도 트레이에 남아 있다"는 안내를 이미 보여줬는지.
     pub tray_hint_shown: bool,
 }
@@ -273,12 +297,14 @@ impl Settings {
         Settings {
             auto: read_dword("Auto").unwrap_or(1) != 0,
             threshold: clamp_threshold(read_dword("Threshold").unwrap_or(THRESHOLD_DEFAULT)),
+            warn: read_dword("Warn").unwrap_or(1) != 0,
             tray_hint_shown: read_dword("TrayHintShown").unwrap_or(0) != 0,
         }
     }
     pub fn save(&self) {
         write_dword("Auto", self.auto as u32);
         write_dword("Threshold", self.threshold);
+        write_dword("Warn", self.warn as u32);
         write_dword("TrayHintShown", self.tray_hint_shown as u32);
     }
 }

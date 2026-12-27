@@ -33,21 +33,31 @@ const ID_PLUS: i32 = 104;
 const ID_AUTOSTART: i32 = 105;
 const ID_OPEN: i32 = 106;
 const ID_EXIT: i32 = 107;
+const ID_WARN: i32 = 108;
+/// 앱 목록의 종료 버튼은 줄마다 201, 202, … 을 씁니다.
+const ID_CLOSE_APP: i32 = 201;
 
 const TICK_MS: u32 = 2000;
 /// 창이 보일 때 앱 목록을 새로 읽는 간격(측정 횟수 기준, 약 6초).
 const APPS_EVERY: u32 = 3;
+/// 쉬는 앱을 가려내기 위해 CPU 사용 시간을 재는 간격(약 30초).
+const IDLE_EVERY: u32 = 15;
 
 // 화면 크기와 배치 (96dpi 기준)
 const W: i32 = 380;
-const H: i32 = 588;
+const H: i32 = 624;
 /// (id, 접근성 이름, x, y, 너비, 높이)
-const BUTTONS: [(i32, &str, i32, i32, i32, i32); 5] = [
+const BUTTONS: [(i32, &str, i32, i32, i32, i32); 10] = [
     (ID_OPTIMIZE, "지금 최적화", 20, 198, 340, 44),
-    (ID_AUTO, "자동 최적화", 300, 464, 44, 24),
-    (ID_MINUS, "자동 최적화 기준 낮추기", 176, 462, 28, 28),
-    (ID_PLUS, "자동 최적화 기준 높이기", 254, 462, 28, 28),
-    (ID_AUTOSTART, "윈도우 시작 시 자동 실행", 300, 522, 44, 24),
+    (ID_CLOSE_APP, "첫째 앱 종료", 306, 324, 40, 20),
+    (ID_CLOSE_APP + 1, "둘째 앱 종료", 306, 348, 40, 20),
+    (ID_CLOSE_APP + 2, "셋째 앱 종료", 306, 372, 40, 20),
+    (ID_CLOSE_APP + 3, "넷째 앱 종료", 306, 396, 40, 20),
+    (ID_CLOSE_APP + 4, "다섯째 앱 종료", 306, 420, 40, 20),
+    (ID_AUTO, "자동 최적화", 300, 500, 44, 24),
+    (ID_MINUS, "자동 최적화 기준 낮추기", 176, 498, 28, 28),
+    (ID_PLUS, "자동 최적화 기준 높이기", 254, 498, 28, 28),
+    (ID_AUTOSTART, "윈도우 시작 시 자동 실행", 300, 558, 44, 24),
 ];
 
 const BG: Rgb = 0x181F2A;
@@ -92,8 +102,14 @@ struct App {
     /// 5분 뒤 효과 확인 결과를 보여주는 둘째 줄.
     status_later: RefCell<String>,
     retention: RefCell<Option<RetentionCheck>>,
-    apps: RefCell<Vec<(String, u64)>>,
+    apps: RefCell<Vec<AppUsage>>,
+    idle: RefCell<IdleTracker>,
+    warning: RefCell<WarnPolicy>,
+    /// 종료를 요청한 앱과 그 시각.
+    closing: RefCell<Option<(AppUsage, u64)>>,
     ticks: Cell<u32>,
+    /// 마지막 조작이 키보드였는지.
+    keyboard: Cell<bool>,
     history: RefCell<History>,
     policy: RefCell<AutoPolicy>,
 }
@@ -110,11 +126,15 @@ thread_local! {
         icon_percent: Cell::new(u32::MAX),
         taskbar_msg: Cell::new(0),
         fonts: Cell::new(None),
-        status: RefCell::new("아직 최적화하지 않았습니다".into()),
+        status: RefCell::new(String::new()),
         status_later: RefCell::new(String::new()),
         retention: RefCell::new(None),
         apps: RefCell::new(Vec::new()),
+        idle: RefCell::new(IdleTracker::new()),
+        warning: RefCell::new(WarnPolicy::new()),
+        closing: RefCell::new(None),
         ticks: Cell::new(0),
+        keyboard: Cell::new(false),
         history: RefCell::new(History::new()),
         policy: RefCell::new(AutoPolicy::new()),
     };
@@ -171,6 +191,12 @@ pub fn run() {
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // 초점 테두리는 키보드로 조작할 때만 보여줍니다.
+            match msg.message {
+                WM_KEYDOWN => APP.with(|a| a.keyboard.set(true)),
+                WM_LBUTTONDOWN => APP.with(|a| a.keyboard.set(false)),
+                _ => {}
+            }
             if IsDialogMessageW(hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -268,7 +294,7 @@ unsafe fn layout(hwnd: HWND, position: Option<&RECT>) {
 }
 
 unsafe fn show(hwnd: HWND) {
-    APP.with(|a| *a.apps.borrow_mut() = sys::heavy_apps());
+    refresh_apps(hwnd, &sys::processes());
     ShowWindow(hwnd, SW_SHOWNORMAL);
     SetForegroundWindow(hwnd);
 }
@@ -358,8 +384,7 @@ unsafe fn balloon(a: &App, text: &str) {
 }
 
 unsafe fn tray_menu(hwnd: HWND) {
-    let (auto, autostart, busy) =
-        APP.with(|a| (a.settings.get().auto, a.autostart.get(), a.busy.get()));
+    let (s, autostart, busy) = APP.with(|a| (a.settings.get(), a.autostart.get(), a.busy.get()));
     let menu = CreatePopupMenu();
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
     let add = |flags: u32, id: i32, s: &str| {
@@ -368,7 +393,8 @@ unsafe fn tray_menu(hwnd: HWND) {
     add(MF_STRING, ID_OPEN, "열기");
     add(if busy { MF_GRAYED } else { MF_STRING }, ID_OPTIMIZE, "지금 최적화");
     add(MF_SEPARATOR, 0, "");
-    add(check(auto), ID_AUTO, "자동 최적화");
+    add(check(s.auto), ID_AUTO, "자동 최적화");
+    add(check(s.warn), ID_WARN, "과부하가 이어지면 알림");
     add(check(autostart), ID_AUTOSTART, "윈도우 시작 시 자동 실행");
     add(MF_SEPARATOR, 0, "");
     add(MF_STRING, ID_EXIT, "종료");
@@ -399,19 +425,59 @@ unsafe fn repaint(hwnd: HWND) {
     }
 }
 
+/// 최근 움직임이 없던 프로세스. 지금 앞에 있는 앱은 통째로 제외합니다.
+fn idle_targets(a: &App, now: u64) -> Vec<u32> {
+    let list = sys::processes();
+    let front = sys::foreground_pid();
+    let front_exe = list.iter().find(|p| p.pid == front).map_or("", |p| p.exe.as_str());
+    let tracker = a.idle.borrow();
+    list.iter()
+        .filter(|p| {
+            p.bytes >= sys::MIN_TRIM_BYTES
+                && p.pid != std::process::id()
+                && !p.exe.eq_ignore_ascii_case(front_exe)
+                && tracker.is_idle(now, p.pid, p.created)
+        })
+        .map(|p| p.pid)
+        .collect()
+}
+
 fn start_optimize(automatic: bool, notify: bool) {
     let started = APP.with(|a| {
-        if a.busy.replace(true) {
+        if a.busy.get() {
             return None;
         }
+        let now = unsafe { GetTickCount64() };
+        let targets = idle_targets(a, now);
+        if targets.is_empty() {
+            let text = if a.idle.borrow().ready(now) {
+                "정리할 만한 쉬는 앱이 없습니다"
+            } else {
+                "쉬는 앱을 찾는 중입니다. 3분쯤 뒤에 다시 눌러 주세요"
+            };
+            if automatic {
+                a.policy.borrow_mut().finished(now, 0, a.mem.get().total);
+            } else {
+                *a.status.borrow_mut() = text.into();
+                a.status_later.borrow_mut().clear();
+            }
+            if notify {
+                unsafe { balloon(a, text) };
+            }
+            return Some((a.hwnd.get(), targets));
+        }
+        a.busy.set(true);
         a.notify.set(notify);
-        Some(a.hwnd.get())
+        Some((a.hwnd.get(), targets))
     });
-    let Some(hwnd) = started else { return };
+    let Some((hwnd, targets)) = started else { return };
     unsafe { repaint(hwnd) };
+    if targets.is_empty() {
+        return;
+    }
     let target = hwnd as usize;
     let work = move || {
-        let result = Box::into_raw(Box::new((automatic, sys::optimize(automatic))));
+        let result = Box::into_raw(Box::new((automatic, sys::optimize(&targets))));
         unsafe {
             if PostMessageW(target as HWND, WM_DONE, 0, result as isize) == 0 {
                 drop(Box::from_raw(result));
@@ -423,6 +489,80 @@ fn start_optimize(automatic: bool, notify: bool) {
     }
 }
 
+// ───────────── 앱 종료 ─────────────
+
+/// 앱 목록을 새로 읽고, 줄 수에 맞춰 종료 버튼을 보이거나 숨깁니다.
+unsafe fn refresh_apps(hwnd: HWND, list: &[sys::Proc]) {
+    let count = APP.with(|a| {
+        *a.apps.borrow_mut() = sys::heavy_apps(list);
+        a.apps.borrow().len()
+    });
+    for i in 0..TOP_APPS {
+        let show = if i < count { SW_SHOWNA } else { SW_HIDE };
+        ShowWindow(GetDlgItem(hwnd, ID_CLOSE_APP + i as i32), show);
+    }
+}
+
+unsafe fn close_app(hwnd: HWND, row: usize) {
+    // 확인 창이 떠 있는 동안 목록이 바뀔 수 있으므로 대상을 먼저 복사합니다.
+    let Some(app) = APP.with(|a| a.apps.borrow().get(row).cloned()) else { return };
+    let question = format!(
+        "{} 앱을 종료할까요? ({} 사용 중)\n\n이 앱의 창을 모두 닫습니다. 저장하지 않은 작업이 있으면 먼저 저장해 주세요.",
+        app.label,
+        format_bytes(app.bytes)
+    );
+    let style = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
+    if MessageBoxW(hwnd, wide(&question).as_ptr(), wide(TITLE).as_ptr(), style) != IDYES {
+        return;
+    }
+    let sent = sys::request_close(&app.exe);
+    APP.with(|a| {
+        a.status_later.borrow_mut().clear();
+        *a.status.borrow_mut() = if sent {
+            *a.closing.borrow_mut() = Some((app.clone(), GetTickCount64()));
+            format!("{} 종료를 요청했습니다", app.label)
+        } else {
+            format!("{} 앱은 직접 종료해 주세요 (관리자 권한 등)", app.label)
+        };
+    });
+    repaint(hwnd);
+}
+
+/// 종료를 요청하고 몇 초 뒤 실제로 끝났는지 알려줍니다.
+fn check_closing(a: &App, now: u64) {
+    let mut slot = a.closing.borrow_mut();
+    let Some((app, since)) = slot.as_ref() else { return };
+    let waited = now.saturating_sub(*since);
+    if waited < 4_000 {
+        return;
+    }
+    let text = match sys::close_state(&app.exe) {
+        sys::CloseState::Closed => format!("{} 종료 · {} 사용 중이었습니다", app.label, format_bytes(app.bytes)),
+        sys::CloseState::WindowOpen => format!("{} 창을 확인해 주세요 (저장 여부를 묻는 중일 수 있음)", app.label),
+        sys::CloseState::Background => format!("{} 창은 닫혔지만 뒤에서 계속 실행 중입니다", app.label),
+    };
+    // 저장 창에 답하는 동안은 1분까지 더 지켜봅니다.
+    let done = !matches!(sys::close_state(&app.exe), sys::CloseState::WindowOpen) || waited > 60_000;
+    *a.status.borrow_mut() = text;
+    if done {
+        *slot = None;
+    }
+}
+
+/// 과부하가 이어지면 원인이 되는 앱을 알려줍니다.
+unsafe fn warn_overload(a: &App, list: &[sys::Proc]) {
+    let percent = a.mem.get().percent;
+    let text = match sys::heavy_apps(list).first() {
+        Some(app) => format!(
+            "메모리 사용률이 {percent}%입니다. {} 앱이 {}를 쓰고 있습니다. 여기를 눌러 확인해 보세요.",
+            app.label,
+            format_bytes(app.bytes)
+        ),
+        None => format!("메모리 사용률이 {percent}%입니다. 여기를 눌러 확인해 보세요."),
+    };
+    balloon(a, &text);
+}
+
 unsafe fn optimize_done(hwnd: HWND, automatic: bool, outcome: sys::Outcome) {
     let freed = outcome.freed;
     let visible = IsWindowVisible(hwnd) != 0;
@@ -431,9 +571,6 @@ unsafe fn optimize_done(hwnd: HWND, automatic: bool, outcome: sys::Outcome) {
         a.mem.set(Mem::read());
         let now = GetTickCount64();
         a.policy.borrow_mut().finished(now, freed, a.mem.get().total);
-        if visible {
-            *a.apps.borrow_mut() = sys::heavy_apps();
-        }
         let mut t: SYSTEMTIME = zeroed();
         GetLocalTime(&mut t);
         let result = if freed < 1024 * 1024 {
@@ -456,6 +593,8 @@ unsafe fn optimize_done(hwnd: HWND, automatic: bool, outcome: sys::Outcome) {
     repaint(hwnd);
     if !visible {
         sys::trim_self();
+    } else {
+        refresh_apps(hwnd, &sys::processes());
     }
 }
 
@@ -482,10 +621,24 @@ unsafe fn tick(hwnd: HWND) {
         let now = GetTickCount64();
         check_retention(a, now, m);
         a.ticks.set(a.ticks.get().wrapping_add(1));
-        if visible && a.ticks.get() % APPS_EVERY == 0 {
-            *a.apps.borrow_mut() = sys::heavy_apps();
-        }
+        check_closing(a, now);
         let s = a.settings.get();
+        let warn = a.warning.borrow_mut().sample(now, m.percent, s.threshold) && s.warn;
+        let track = a.ticks.get() % IDLE_EVERY == 0;
+        let list_apps = visible && a.ticks.get() % APPS_EVERY == 0;
+        if warn || track || list_apps {
+            let list = sys::processes();
+            if track {
+                let times = list.iter().map(|p| (p.pid, p.created, p.cpu));
+                a.idle.borrow_mut().sample(now, times);
+            }
+            if warn {
+                warn_overload(a, &list);
+            }
+            if list_apps {
+                refresh_apps(hwnd, &list);
+            }
+        }
         s.auto
             && !a.busy.get()
             && a.policy.borrow_mut().sample(now, m.percent, s.threshold)
@@ -515,6 +668,15 @@ unsafe fn command(hwnd: HWND, id: i32) {
             sys::set_autostart(!a.autostart.get());
             a.autostart.set(sys::autostart_enabled());
         }),
+        ID_WARN => APP.with(|a| {
+            let mut s = a.settings.get();
+            s.warn = !s.warn;
+            s.save();
+            a.settings.set(s);
+        }),
+        id if (ID_CLOSE_APP..ID_CLOSE_APP + TOP_APPS as i32).contains(&id) => {
+            close_app(hwnd, (id - ID_CLOSE_APP) as usize)
+        }
         ID_OPEN => show(hwnd),
         ID_EXIT => {
             DestroyWindow(hwnd);
@@ -553,32 +715,51 @@ fn draw_window(a: &App, c: &mut Canvas, d: i32) {
     }
     c.graph(g, a.history.borrow().values(), History::CAP, 2.0 * d as f32 / 96.0, color);
 
-    c.text(&a.status.borrow(), r(20, 247, 340, 18), f.small, TEXT, DT_CENTER);
-    c.text(&a.status_later.borrow(), r(20, 265, 340, 18), f.small, MUTED, DT_CENTER);
+    let status = a.status.borrow();
+    let later = a.status_later.borrow();
+    let advice = if m.percent < COMFORTABLE_PERCENT.min(s.threshold) {
+        "여유가 충분해 지금은 최적화가 필요 없습니다"
+    } else {
+        "쉬는 앱만 골라 정리합니다"
+    };
+    // 알릴 결과가 있으면 결과를, 빈 줄에는 지금 상태에 맞는 안내를 보여줍니다.
+    let (first, second) = match (status.is_empty(), later.is_empty()) {
+        (true, _) => (advice, ""),
+        (_, true) => (status.as_str(), advice),
+        _ => (status.as_str(), later.as_str()),
+    };
+    c.text(first, r(20, 247, 340, 18), f.small, TEXT, DT_CENTER);
+    c.text(second, r(20, 265, 340, 18), f.small, MUTED, DT_CENTER);
 
-    c.round_rect(r(20, 290, 340, 144), rad(8), CARD);
-    c.text("메모리를 많이 쓰는 앱", r(36, 299, 300, 22), f.bold, TEXT, DT_LEFT);
+    c.round_rect(r(20, 290, 340, 180), rad(8), CARD);
+    c.text("끌 수 있는 앱", r(36, 299, 300, 22), f.bold, TEXT, DT_LEFT);
     let apps = a.apps.borrow();
-    let most = apps.first().map_or(1, |x| x.1.max(1));
-    for (i, (name, bytes)) in apps.iter().enumerate() {
-        let y = 324 + i as i32 * 20;
-        c.text(name, r(36, y, 164, 20), f.small, TEXT, DT_LEFT);
-        let bar = (72 * bytes / most) as i32;
-        c.round_rect(r(208, y + 8, bar.max(4), 4), rad(2), 0x7F93AD);
-        c.text(&format_bytes(*bytes), r(284, y, 60, 20), f.small, TEXT, DT_RIGHT);
+    let most = apps.first().map_or(1, |x| x.bytes.max(1));
+    for (i, app) in apps.iter().enumerate() {
+        let y = 324 + i as i32 * 24;
+        c.text(&app.label, r(36, y, 146, 20), f.small, TEXT, DT_LEFT);
+        let bar = (48 * app.bytes / most) as i32;
+        c.round_rect(r(188, y + 8, bar.max(4), 4), rad(2), 0x7F93AD);
+        c.text(&format_bytes(app.bytes), r(238, y, 60, 20), f.small, TEXT, DT_RIGHT);
     }
+    if apps.is_empty() {
+        c.text("창이 열려 있는 앱이 없습니다", r(36, 324, 300, 20), f.small, MUTED, DT_LEFT);
+    }
+    let rest = m.used().saturating_sub(apps.iter().map(|x| x.bytes).sum());
+    c.text("윈도우, 보안, 백그라운드 등", r(36, 444, 190, 20), f.small, MUTED, DT_LEFT);
+    c.text(&format_bytes(rest), r(238, 444, 60, 20), f.small, MUTED, DT_RIGHT);
 
-    c.round_rect(r(20, 442, 340, 66), rad(8), CARD);
-    c.text("자동 최적화", r(36, 454, 134, 22), f.bold, TEXT, DT_LEFT);
-    c.text("이 비율을 넘으면 실행", r(36, 476, 134, 18), f.small, MUTED, DT_LEFT);
+    c.round_rect(r(20, 478, 340, 66), rad(8), CARD);
+    c.text("자동 최적화", r(36, 490, 134, 22), f.bold, TEXT, DT_LEFT);
+    c.text("이 비율을 넘으면 실행", r(36, 512, 134, 18), f.small, MUTED, DT_LEFT);
     let value = if s.auto { TEXT } else { MUTED };
-    c.text(&format!("{}%", s.threshold), r(204, 464, 50, 24), f.bold, value, DT_CENTER);
+    c.text(&format!("{}%", s.threshold), r(204, 500, 50, 24), f.bold, value, DT_CENTER);
 
-    c.round_rect(r(20, 516, 340, 36), rad(8), CARD);
-    c.text("윈도우 시작 시 자동 실행", r(36, 522, 240, 24), f.bold, TEXT, DT_LEFT);
+    c.round_rect(r(20, 552, 340, 36), rad(8), CARD);
+    c.text("윈도우 시작 시 자동 실행", r(36, 558, 240, 24), f.bold, TEXT, DT_LEFT);
 
     let own = format!("램지기 {} · 자체 메모리 {}", env!("CARGO_PKG_VERSION"), format_bytes(sys::own_memory()));
-    c.text(&own, r(20, 560, 340, 20), f.small, MUTED, DT_CENTER);
+    c.text(&own, r(20, 596, 340, 20), f.small, MUTED, DT_CENTER);
 }
 
 fn draw_button(a: &App, c: &mut Canvas, d: i32, id: i32, state: u32) {
@@ -586,11 +767,12 @@ fn draw_button(a: &App, c: &mut Canvas, d: i32, id: i32, state: u32) {
     let s = a.settings.get();
     let full = RECT { left: 0, top: 0, right: c.w, bottom: c.h };
     let pressed = state & ODS_SELECTED != 0;
-    let focused = state & ODS_FOCUS != 0 && state & ODS_NOFOCUSRECT == 0;
+    let focused = state & ODS_FOCUS != 0 && a.keyboard.get();
     let bg = if id == ID_OPTIMIZE { BG } else { CARD };
     let radius = match id {
         ID_OPTIMIZE => px(8, d) as f32,
         ID_MINUS | ID_PLUS => px(6, d) as f32,
+        id if id >= ID_CLOSE_APP => px(5, d) as f32,
         _ => c.h as f32 / 2.0,
     };
     c.clear(bg);
@@ -612,6 +794,10 @@ fn draw_button(a: &App, c: &mut Canvas, d: i32, id: i32, state: u32) {
             c.round_rect(body, radius, fill);
             let label = if busy { "최적화하는 중…" } else { "지금 최적화" };
             c.text(label, full, f.bold, ink, DT_CENTER);
+        }
+        id if id >= ID_CLOSE_APP => {
+            c.round_rect(body, radius, if pressed { 0x4A586D } else { RAISED });
+            c.text("종료", full, f.small, TEXT, DT_CENTER);
         }
         ID_MINUS | ID_PLUS => {
             c.round_rect(body, radius, if pressed { 0x4A586D } else { RAISED });
@@ -659,6 +845,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 update_tray(a, NIM_ADD);
             });
             layout(hwnd, None);
+            APP.with(|a| {
+                let list = sys::processes();
+                let times = list.iter().map(|p| (p.pid, p.created, p.cpu));
+                a.idle.borrow_mut().sample(GetTickCount64(), times);
+            });
             // 다른 타이머와 묶어 깨어나게 해 배터리를 아낍니다.
             SetCoalescableTimer(hwnd, 1, TICK_MS, None, 500);
             0
@@ -704,7 +895,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TRAY => {
             match lp as u32 {
-                WM_LBUTTONUP => show(hwnd),
+                WM_LBUTTONUP | NIN_BALLOONUSERCLICK => show(hwnd),
                 WM_RBUTTONUP => tray_menu(hwnd),
                 _ => {}
             }
