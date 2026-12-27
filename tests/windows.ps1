@@ -30,6 +30,10 @@ Check ((Get-ItemProperty $run).RamJigi -like '*--tray') '자동 실행 등록'
 
 $app = Start-Process $exe '--tray' -PassThru
 Start-Sleep 8
+if ($app.HasExited) {
+  Write-Host ('종료 코드 0x{0:X8}' -f $app.ExitCode)
+  Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error','Windows Error Reporting'} -MaxEvents 5 -ErrorAction SilentlyContinue | Where-Object Message -Match 'RamJigi' | ForEach-Object { Write-Host $_.Message }
+}
 Check (-not $app.HasExited) '트레이로 실행'
 Check (-not [W]::IsWindowVisible((Window))) '창이 숨겨진 채 시작'
 $hidden = PrivateMB $app.Id
