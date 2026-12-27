@@ -51,15 +51,20 @@ Start-Process $exe
 Start-Sleep 8
 Check ([W]::IsWindowVisible((Window))) '다시 실행하면 창이 열림'
 
-# 가만히 쉬는 프로그램, 계속 일하는 프로그램, 창이 있는 프로그램을 하나씩 준비합니다.
-# 내용이 같은 페이지는 윈도우가 스스로 합쳐 버리므로 무작위 값으로 채웁니다.
-$fill = '$b = [byte[]]::new(600MB); [Random]::new().NextBytes($b); '
-$idle = Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', ($fill + 'Start-Sleep 900; $b.Length')
-$busy = Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', ($fill + 'while ($true) { for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 2 } }')
-$source = 'using System; using System.Windows.Forms; public static class P { static byte[] b = new byte[300 << 20];
-  [STAThread] public static void Main() { new Random().NextBytes(b); Application.Run(new Form { Text = "BigApp" }); } }'
-Set-Content "$env:TEMP\BigApp.cs" $source
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe "/out:$env:TEMP\BigApp.exe" "$env:TEMP\BigApp.cs"
+# 쉬는 프로그램, 계속 일하는 프로그램, 창이 있는 프로그램을 하나씩 준비합니다.
+# 윈도우도 오래 쉬는 프로그램을 스스로 조금씩 정리하므로, Idle은 누르기 직전까지 20초마다
+# 메모리를 살짝 건드려 유지합니다. (CPU는 거의 쓰지 않아 램지기에는 쉬는 것으로 보입니다.)
+$csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$stop = "$env:TEMP\idle-stop"
+function Build($name, $body) {
+  Set-Content "$env:TEMP\$name.cs" "using System; using System.IO; using System.Threading; using System.Windows.Forms; public static class P { static byte[] b = new byte[300 << 20]; static void Touch() { for (int i = 0; i < b.Length; i += 4096) b[i]++; } [STAThread] public static void Main(string[] a) { new Random().NextBytes(b); $body } }"
+  $null = & $csc /nologo /target:winexe "/out:$env:TEMP\$name.exe" "$env:TEMP\$name.cs"
+}
+Build Idle 'while (true) { if (!File.Exists(a[0])) Touch(); Thread.Sleep(20000); }'
+Build Busy 'while (true) Touch();'
+Build BigApp 'Application.Run(new Form { Text = "BigApp" });'
+$idle = Start-Process "$env:TEMP\Idle.exe" "`"$stop`"" -PassThru
+$busy = Start-Process "$env:TEMP\Busy.exe" -PassThru
 $big = Start-Process "$env:TEMP\BigApp.exe" -PassThru
 
 # 창을 연 채 두고 자체 메모리와 핸들이 계속 늘어나는지도 함께 봅니다.
@@ -74,6 +79,7 @@ Check ($u2.Commit - $u1.Commit -lt 0.5 -and $u2.Handles - $u1.Handles -lt 10 -an
 
 $BM_CLICK = 0x00F5
 function Click($h) { $null = [W]::PostMessage($h, $BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero) }
+Set-Content $stop ''
 $before = AvailMB
 $idleBefore = PrivateMB $idle.Id
 $busyBefore = PrivateMB $busy.Id
@@ -83,7 +89,7 @@ $after = AvailMB
 $idleAfter = PrivateMB $idle.Id
 $busyAfter = PrivateMB $busy.Id
 Check (-not $app.HasExited) '최적화 뒤에도 정상 실행'
-Check ($idleBefore -gt 500) "정리 전에는 메모리를 차지하고 있음 ($idleBefore MB)"
+Check ($idleBefore -gt 250) "정리 전에는 메모리를 차지하고 있음 ($idleBefore MB)"
 Check ($idleAfter -lt $idleBefore / 2) "쉬는 프로그램은 정리 ($idleBefore → $idleAfter MB)"
 Check ($busyAfter -gt $busyBefore * 0.9) "일하는 프로그램은 그대로 ($busyBefore → $busyAfter MB)"
 Check (-not $idle.HasExited) '정리된 프로그램도 계속 실행'
